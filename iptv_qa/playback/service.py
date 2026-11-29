@@ -21,6 +21,7 @@ from .constants import (TV_COOKIE, STATIC_FILES, PLAYER_CSP, PLAY_PATH, STREAM_P
                         MAX_SEGMENT_BYTES, TRANSCODE_START_TIMEOUT, BOM,
                         TV_PLAYLIST_PATH, TV_RACE_PATH, TV_RSTREAM_PATH, TV_RACE_VIEWS,
                         TV_RACE_CACHE_SECONDS, TV_RACE_CACHE_LIMIT, RACE_BUDGET,
+                        TV_WATCH_GAP_SECONDS, TV_WATCH_LIMIT,
                         RACE_BUDGET_ALL_FAILING)
 from .proxy import is_blocked_url, fetch_upstream, rewrite_playlist, NotHls
 from . import reqlog
@@ -63,6 +64,7 @@ class TVPlugin:
         self.race_func = race_func
         self.race_cache = OrderedDict()
         self.race_lock = threading.Lock()
+        self.tv_watching = OrderedDict()   # (ip, token) -> ((view, channel), last_seen)
         self.prefetcher = Prefetcher(race_func=race_func, mode=prefetch_mode,
                                      max_channels=prefetch_max_channels,
                                      ttl=TV_RACE_CACHE_SECONDS,
@@ -75,6 +77,8 @@ class TVPlugin:
         self.sessions = Sessions()
         self.transcoders = Transcoders(ffmpeg or os.environ.get('IPTV_TV_FFMPEG', 'ffmpeg'),
                                        limit=transcode_limit, idle_seconds=transcode_idle_seconds)
+        self.non_hls_urls = OrderedDict()   # url -> expires_at
+        self._non_hls_lock = threading.Lock()
         self._stopped = threading.Event()
         self._reaper = threading.Thread(target=self._reap_loop, daemon=True)
         self._reaper.start()
@@ -103,7 +107,11 @@ class TVPlugin:
     def authorized(self, handler):
         value = self.session_token(handler)
         with self.auth_lock:
-            return bool(value) and self.auth_tokens.get(value,0)>time.time()
+            expires = self.auth_tokens.get(value, 0)
+            if bool(value) and expires > time.time():
+                self.auth_tokens.move_to_end(value)
+                return True
+            return False
 
     def playback_session(self, handler):
         token=self.session_token(handler)
@@ -144,6 +152,8 @@ class TVPlugin:
         except ValueError:
             return None
         if length <= 0 or length > MAX_BODY_BYTES:
+            if length > MAX_BODY_BYTES:
+                handler.close_connection = True
             return None
         try:
             return json.loads(handler.rfile.read(length).decode('utf-8'))
@@ -318,6 +328,61 @@ class TVPlugin:
         self.send_json(handler, {'ok': True}, 200, {'Set-Cookie': cookie})
         return True
 
+    def _remember_non_hls(self, url, ttl=600):
+        now = time.time()
+        with self._non_hls_lock:
+            self.non_hls_urls[url] = now + ttl
+            self.non_hls_urls.move_to_end(url)
+            while len(self.non_hls_urls) > 1024:
+                self.non_hls_urls.popitem(last=False)
+
+    def _is_non_hls(self, url):
+        now = time.time()
+        with self._non_hls_lock:
+            exp = self.non_hls_urls.get(url)
+            if not exp or exp <= now:
+                self.non_hls_urls.pop(url, None)
+                return False
+            return True
+
+    @staticmethod
+    def _transcode_key(endpoint, slot):
+        signature = endpoint['url'] + json.dumps(endpoint['headers'], sort_keys=True)
+        return str(int(hashlib.sha256(signature.encode()).hexdigest()[:16], 16)) + '-' + str(slot)
+
+    def _maybe_prewarm_transcode(self, lines):
+        if not lines or not self.transcoders.has_room():
+            return
+        # Only pre-start ffmpeg when every line (or the leading line when single)
+        # is already known to be non-HLS (e.g. FLV live streams) and there is
+        # spare capacity so an active viewer's transcoder is never evicted.
+        if not all(self._is_non_hls(line['url']) for line in lines):
+            return
+        line = lines[0]
+        key = self._transcode_key(line, 0)
+        if self.transcoders.get(key) is not None:
+            return
+
+        def start_bg():
+            if not self.transcoders.has_room():
+                return
+            try:
+                self.transcoders.start(key, line['url'], line['headers'], prewarm=True)
+            except OSError:
+                pass
+
+        threading.Thread(target=start_bg, daemon=True).start()
+
+    def invalidate_channel(self, scope=None, channel_id=None):
+        with self.race_lock:
+            if scope is None and channel_id is None:
+                self.race_cache.clear()
+            else:
+                for key in list(self.race_cache):
+                    if (scope is None or key[0] == scope) and (channel_id is None or key[1] == channel_id):
+                        self.race_cache.pop(key, None)
+        self.prefetcher.invalidate(scope, channel_id)
+
     def handle_prefetch(self, handler):
         if not self.prefetcher.enabled():
             self.send_json(handler, {'ok': True, 'warmed': False})
@@ -346,6 +411,7 @@ class TVPlugin:
             return True
         self.prefetcher.warm(session['library_scope'], nxt['id'], self.line_stats.order(lines),
                              mode=mode)
+        self._maybe_prewarm_transcode(lines)
         self.send_json(handler, {'ok': True, 'warmed': True})
         return True
 
@@ -492,17 +558,23 @@ class TVPlugin:
 
     def _race_winner(self, view, channel_id, lines):
         """Winner for a channel; a fresh race's winner still carries its probe bytes."""
-        prefetched = self.prefetcher.get(view, channel_id)
-        if prefetched is not None:
-            reqlog.note(pick='prewarm', slot=prefetched.get('index'))
-            return prefetched
         key = (view, channel_id)
         now = time.time()
         with self.race_lock:
             hit = self.race_cache.get(key)
             if hit and hit[0] > now:
+                # Sliding expiry: while the TV keeps refreshing this channel it
+                # stays on the same line. Another line has unrelated segment
+                # numbers, so a mid-viewing switch makes the player jump or stall.
+                self.race_cache[key] = (now + TV_RACE_CACHE_SECONDS, hit[1])
+                self.race_cache.move_to_end(key)
                 reqlog.note(pick='cache', slot=hit[1].get('index'))
                 return hit[1]
+        prefetched = self.prefetcher.get(view, channel_id)
+        if prefetched is not None:
+            reqlog.note(pick='prewarm', slot=prefetched.get('index'))
+            self._remember_winner(key, now, prefetched)
+            return prefetched
         lines = self.line_stats.order(lines)
         if len(lines) == 1:
             # Nothing to race against: probing first only delays the start.
@@ -521,11 +593,33 @@ class TVPlugin:
         reqlog.note(pick='race' if winner is not None else 'race_failed',
                     slot=winner.get('index') if winner else None)
         if winner is not None:
-            with self.race_lock:
-                self.race_cache[key] = (now + TV_RACE_CACHE_SECONDS, strip_probe(winner))
-                while len(self.race_cache) > TV_RACE_CACHE_LIMIT:
-                    self.race_cache.popitem(last=False)
+            self._remember_winner(key, now, winner)
         return winner
+
+    def _remember_winner(self, key, now, winner):
+        with self.race_lock:
+            self.race_cache[key] = (now + TV_RACE_CACHE_SECONDS, strip_probe(winner))
+            self.race_cache.move_to_end(key)
+            while len(self.race_cache) > TV_RACE_CACHE_LIMIT:
+                self.race_cache.popitem(last=False)
+
+    def _forget_winner(self, view, channel_id):
+        """The chosen line failed: the next request races again."""
+        with self.race_lock:
+            self.race_cache.pop((view, channel_id), None)
+
+    def _is_switch(self, handler, token, view, channel_id):
+        """True when this client opens a channel, False for a refresh of the one it watches."""
+        key = (handler.client_address[0], token)
+        now = time.time()
+        with self.race_lock:
+            previous = self.tv_watching.get(key)
+            self.tv_watching[key] = ((view, channel_id), now)
+            self.tv_watching.move_to_end(key)
+            while len(self.tv_watching) > TV_WATCH_LIMIT:
+                self.tv_watching.popitem(last=False)
+        return (previous is None or previous[0] != (view, channel_id)
+                or now - previous[1] > TV_WATCH_GAP_SECONDS)
 
     def _prefetch_next(self, view, channel_id, rows=None):
         """Warm the channel after channel_id in the given view, if enabled."""
@@ -540,6 +634,16 @@ class TVPlugin:
         lines = [{'url': line['url'], 'headers': line['headers']} for line in nxt['lines']]
         if lines:
             self.prefetcher.warm(view, nxt['id'], self.line_stats.order(lines))
+            self._maybe_prewarm_transcode(lines)
+
+    def _cached_winner(self, view, channel_id):
+        key = (view, channel_id)
+        now = time.time()
+        with self.race_lock:
+            hit = self.race_cache.get(key)
+            if hit and hit[0] > now:
+                return hit[1]
+        return self.prefetcher.get(view, channel_id)
 
     def serve_token_race(self, handler, view, channel_id):
         if not self.tv_tokens:
@@ -560,23 +664,37 @@ class TVPlugin:
         lines = [{'url': line['url'], 'headers': line['headers']}
                  for line in channel['lines']]
         reqlog.note(view=view, ch=channel_id[:12], name=channel.get('name'), lines=len(lines))
-        winner = self._race_winner(view, channel_id, lines)
+        is_head = handler.command == 'HEAD'
+        # HEAD probes (TV apps send them in batches) neither count as watching,
+        # trigger new races, consume single-use manifests, nor warm anything.
+        switched = (not is_head) and self._is_switch(handler, token, view, channel_id)
+        if not is_head:
+            reqlog.note(switch=switched)
+        if is_head:
+            winner = self._cached_winner(view, channel_id)
+            if winner is None and lines:
+                winner = self.line_stats.order(lines)[0]
+        else:
+            winner = self._race_winner(view, channel_id, lines)
         if winner is None:
             if not lines:
                 self.send_json(handler, {'error': 'channel_or_line_inactive'}, 404)
                 return True
             winner = self.line_stats.order(lines)[0]
             reqlog.note(slot=winner.get('slot'), fallback=True)
-        elif winner.get('probe'):
+        elif (not is_head) and winner.get('probe'):
             # Serve the manifest the race already downloaded and start
             # fetching the segments the player will ask for next.
             self.prefetcher.adopt_race(winner)
-        self._prefetch_next(view, channel_id, rows)
+        if switched:
+            self._prefetch_next(view, channel_id, rows)
         # the template is %-formatted later, so a literal % in the token must be doubled
         template = '/tv/rstream/%d?token=' + quote(token, safe='').replace('%', '%%')
         return self.serve_url(handler, winner['url'], winner['headers'], template,
-                              warm_segments=True,
-                              meta={'ch': channel_id[:12], 'name': channel.get('name')})
+                              warm_segments=(not is_head),
+                              meta={'view': view, 'ch_id': channel_id,
+                                    'ch': channel_id[:12], 'name': channel.get('name')},
+                              on_upstream_error=lambda: self._forget_winner(view, channel_id))
 
     def serve_token_stream(self, handler, rid):
         if not self.tv_tokens:
@@ -591,11 +709,19 @@ class TVPlugin:
             self.send_json(handler, {'error': 'unknown_stream'}, 404)
             return True
         meta = self.registry.meta(rid)
-        reqlog.note(**meta)
+        child_meta = {k: meta[k] for k in ('ch', 'name') if k in meta} or None
+        log_meta = {k: meta[k] for k in ('ch', 'name', 'dur') if k in meta}
+        if log_meta:
+            reqlog.note(**log_meta)
+        view, ch_id = meta.get('view'), meta.get('ch_id')
+        on_error = (lambda: self._forget_winner(view, ch_id)) if view and ch_id else None
+        is_head = handler.command == 'HEAD'
         # the template is %-formatted later, so a literal % in the token must be doubled
         template = '/tv/rstream/%d?token=' + quote(token, safe='').replace('%', '%%')
-        child_meta = {k: meta[k] for k in ('ch', 'name') if k in meta} or None
-        return self.serve_url(handler, pair[0], pair[1], template, meta=child_meta)
+        return self.serve_url(handler, pair[0], pair[1], template,
+                              warm_segments=(not is_head),
+                              meta={'view': view, 'ch_id': ch_id, **child_meta} if view and ch_id else child_meta,
+                              on_upstream_error=on_error)
 
     def serve_playlists(self, handler):
         links = []
@@ -654,8 +780,7 @@ class TVPlugin:
         endpoint = self.resolve_channel(handler, index, slot)
         if endpoint is None:
             return True
-        signature=endpoint['url']+json.dumps(endpoint['headers'],sort_keys=True)
-        key = str(int(hashlib.sha256(signature.encode()).hexdigest()[:16],16))+'-'+str(slot)
+        key = self._transcode_key(endpoint, slot)
         try:
             entry = self.transcoders.start(key, endpoint['url'], endpoint['headers'])
         except OSError:
@@ -667,7 +792,7 @@ class TVPlugin:
             if entry['process'].poll() is not None:
                 self.send_json(handler, {'error': 'transcode_failed'}, 502)
                 return True
-            time.sleep(0.3)
+            time.sleep(0.05)
         if not playlist.is_file():
             self.send_json(handler, {'error': 'transcode_timeout'}, 502)
             return True
@@ -711,11 +836,13 @@ class TVPlugin:
         self.send_media(handler, entry['status'] if entry['status'] in (200, 206) else 200, data, content_type)
 
     def serve_url(self, handler, url, headers, url_template=None, manifest=False,
-                  warm_segments=False, meta=None):
+                  warm_segments=False, meta=None, on_upstream_error=None):
         range_header = handler.headers.get('Range')
+        is_head = handler.command == 'HEAD'
         reqlog.note(host=urlsplit(url).netloc)
         if not range_header:
-            cached = self.prefetcher.wait_bytes(url)
+            cached = (self.prefetcher.wait_bytes(url, timeout=0, consume=False)
+                      if is_head else self.prefetcher.wait_bytes(url))
             if cached is not None:
                 reqlog.note(cache='hit')
                 self._send_cached(handler, cached, url_template, headers, meta)
@@ -729,19 +856,26 @@ class TVPlugin:
         except NotHls:
             reqlog.add_ms('up_ms', upstream_started)
             reqlog.note(err='not_hls')
+            self._remember_non_hls(url)
+            if on_upstream_error:
+                on_upstream_error()
             self.send_json(handler, {'error': 'not_hls'}, 415)
             return True
         except (URLError, OSError, ValueError, ssl.SSLError) as error:
             reqlog.add_ms('up_ms', upstream_started)
             reqlog.note(err=type(error).__name__, detail=str(error)[:80])
+            if on_upstream_error:
+                on_upstream_error()
             self.send_json(handler, {'error': 'upstream_failed', 'detail': str(error)[:200]}, 502)
             return True
         reqlog.add_ms('up_ms', upstream_started)
         reqlog.note(up_st=status)
+        if status >= 400 and on_upstream_error:
+            on_upstream_error()
         if data[:3] == BOM:
             data = data[3:]
         if data.lstrip(b'\r\n \t')[:7] == b'#EXTM3U':
-            if warm_segments and 200 <= status < 300:
+            if warm_segments and not is_head and 200 <= status < 300:
                 self.prefetcher.adopt_manifest(final_url, data, headers)
             text = rewrite_playlist(data.decode('utf-8', 'replace'), final_url, headers,
                                    self.registry.register, url_template, meta)

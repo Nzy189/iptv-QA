@@ -24,6 +24,7 @@ def make_handler(data_dir, public_base, tv_plugin=None, dashboard_enabled=True, 
     data_dir = Path(data_dir)
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
         server_version = 'IPTV-Dashboard'
         sys_version = ''
 
@@ -79,11 +80,11 @@ def make_handler(data_dir, public_base, tv_plugin=None, dashboard_enabled=True, 
                 if path in ('/', '/iptv_summary.html'):
                     history = json.loads((data_dir / 'summaries/iptv_history.json').read_text(encoding='utf-8'))
                     page = render_html(history['runs'], history['generated_at'], catalog_state=tv_plugin.library.summary() if tv_plugin is not None and tv_plugin.library is not None else None)
-                    banner = '<section class="card" style="margin-top:18px"><b id="live-title">读取最新进度…</b><small id="live-detail">页面每 30 秒自动更新</small><div id="progress-wrap" hidden style="background:#e2e7ef;margin-top:10px;border-radius:5px;overflow:hidden"><div id="progress" style="height:6px;background:#155acc;width:0"></div></div></section>'
+                    banner = '<section class="card" style="margin-top:18px"><b id="live-title">读取最新进度…</b><small id="live-detail">页面每 30 秒自动更新</small><div id="progress-wrap" hidden style="background:var(--panel-2,#1c192b);margin-top:10px;border-radius:999px;overflow:hidden"><div id="progress" style="height:6px;background:var(--accent-2,#8b7ba8);width:0;transition:width .3s"></div></div></section>'
                     if tv_plugin is not None and tv_plugin.library is None:
                         banner = banner.replace('</section>',
-                                                '<div style="margin-top:10px"><a href="/tv/" style="color:#155acc;font-weight:600">网页电视</a>'
-                                                '<small style="color:#57606a"> · 按总表优先级自动尝试备用线路</small></div></section>', 1)
+                                                '<div style="margin-top:10px"><a href="/tv/" style="color:var(--accent,#a494c2);font-weight:600">网页电视</a>'
+                                                '<small style="color:var(--dim,#9e96b3)"> · 按总表优先级自动尝试备用线路</small></div></section>', 1)
                     page = page.replace('<section class="cards">', banner + '<section class="cards">', 1)
                     initial = json.dumps(history['generated_at']).replace('<', '\\u003c')
                     script = '''<script>
@@ -187,10 +188,10 @@ refresh();setInterval(refresh,30000);
 class Server(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 16
+    request_queue_size = 64
 
     def __init__(self, *args, **kwargs):
-        self.slots = threading.BoundedSemaphore(16)
+        self.slots = threading.BoundedSemaphore(128)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):

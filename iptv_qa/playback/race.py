@@ -3,8 +3,8 @@ import threading
 import time
 from urllib.parse import urljoin
 
-from .constants import MAX_PLAYLIST_BYTES
-from .proxy import fetch_upstream
+from .constants import MAX_PLAYLIST_BYTES, MAX_SEGMENT_BYTES
+from .proxy import fetch_upstream, open_upstream, read_capped
 
 
 def _manifest_is_hls(data):
@@ -50,6 +50,17 @@ def media_uris(text):
 def _probe(index, line, fetch, segment_cap, state, observe):
     started = time.time()
     ok = False
+    observed = False
+
+    def report_outcome(elapsed):
+        nonlocal observed
+        if observe is not None and not observed:
+            observed = True
+            try:
+                observe(line['url'], ok, elapsed)
+            except Exception:
+                pass
+
     try:
         status, headers, data, final_url = fetch(line['url'], line['headers'], MAX_PLAYLIST_BYTES)
         if status < 200 or status >= 300 or not _manifest_is_hls(data):
@@ -75,8 +86,63 @@ def _probe(index, line, fetch, segment_cap, state, observe):
         segment_uri = _start_media_uri(text)
         if segment_uri is None:
             return
+        seg_url = urljoin(media_base, segment_uri)
+        if fetch is fetch_upstream:
+            handle = open_upstream(seg_url, line['headers'])
+            won = False
+            seg_stream = None
+            try:
+                head = read_capped(handle, segment_cap)
+                if len(head) < 1:
+                    return
+                ok = True
+                startup_elapsed = time.time() - started
+                with state['lock']:
+                    if state['winner'] is None:
+                        won = True
+                        seg_stream = {
+                            'url': seg_url,
+                            'status': handle.getcode(),
+                            'content_type': (handle.headers.get('Content-Type')
+                                             if handle.headers else None) or 'video/mp2t',
+                            'final_url': handle.geturl(),
+                            'event': threading.Event(),
+                            'data': None,
+                        }
+                        probe['segment_stream'] = seg_stream
+                        state['winner'] = {'index': line.get('slot', index), 'url': line['url'],
+                                           'headers': line['headers'], 'final_url': final_url,
+                                           'probe': probe}
+                        report_outcome(startup_elapsed)
+                        state['decided'].set()
+                if not won:
+                    report_outcome(startup_elapsed)
+                    return
+                # Continue streaming the rest of the winning start segment on the
+                # same open connection so adopt_race never has to reconnect.
+                if handle._eof:
+                    seg_stream['data'] = head
+                else:
+                    rest = read_capped(handle, MAX_SEGMENT_BYTES + 1 - len(head))
+                    full = head + rest
+                    if len(full) <= MAX_SEGMENT_BYTES:
+                        if not handle._eof:
+                            tail = handle.read(1)
+                            if not tail:
+                                handle._eof = True
+                            elif len(full) + len(tail) <= MAX_SEGMENT_BYTES:
+                                full += tail
+                            else:
+                                full = None
+                        if full is not None and handle._eof:
+                            seg_stream['data'] = full
+            finally:
+                if seg_stream is not None:
+                    seg_stream['event'].set()
+                handle.finish(drained=bool(won and getattr(handle, '_eof', False)))
+            return
         try:
-            _, _, segment, _ = fetch(urljoin(media_base, segment_uri), line['headers'], segment_cap)
+            _, _, segment, _ = fetch(seg_url, line['headers'], segment_cap)
             if len(segment) < 1:
                 return
         except ValueError:
@@ -87,15 +153,12 @@ def _probe(index, line, fetch, segment_cap, state, observe):
                 state['winner'] = {'index': line.get('slot', index), 'url': line['url'],
                                    'headers': line['headers'], 'final_url': final_url,
                                    'probe': probe}
+                report_outcome(time.time() - started)
                 state['decided'].set()
     except Exception:
         return
     finally:
-        if observe is not None:
-            try:
-                observe(line['url'], ok, time.time() - started)
-            except Exception:
-                pass
+        report_outcome(time.time() - started)
 
 
 def race_lines(lines, budget=10.0, fetch=fetch_upstream, segment_cap=65536, observe=None):
@@ -105,8 +168,9 @@ def race_lines(lines, budget=10.0, fetch=fetch_upstream, segment_cap=65536, obse
     object a live player starts on returns data within the overall budget.
     Losing probes are daemon threads and are abandoned once a winner is
     chosen; they still report their outcome to ``observe(url, ok, seconds)``.
-    The winner carries the probe's manifest bytes under ``probe`` so the
-    caller can serve them without a second upstream round trip; callers
+    The winner carries the probe's manifest bytes (and the winning start
+    segment stream when using the pooled upstream client) under ``probe`` so
+    the caller can reuse them without extra upstream round trips; callers
     must drop ``probe`` before caching the winner.
     """
     lines = list(lines or [])

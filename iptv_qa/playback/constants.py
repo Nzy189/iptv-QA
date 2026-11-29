@@ -23,6 +23,10 @@ TV_RSTREAM_PATH = re.compile(r'^/tv/rstream/(\d+)$')
 TV_RACE_VIEWS = ('main', 'live', 'english')
 TV_RACE_CACHE_SECONDS = 60
 TV_RACE_CACHE_LIMIT = 512
+# A TV app refreshes a live playlist every few seconds; a request for the
+# same channel within this gap is the same viewing, not a new switch.
+TV_WATCH_GAP_SECONDS = 60
+TV_WATCH_LIMIT = 256
 RACE_BUDGET = 10.0
 RACE_BUDGET_ALL_FAILING = 3.0
 SEGMENT_NAME = re.compile(r'^[A-Za-z0-9._-]+$')

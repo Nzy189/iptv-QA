@@ -2,12 +2,33 @@
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+from unittest.mock import Mock
 
 from iptv_qa.playback import race
 from iptv_qa.playback.linestats import LineStats
 from iptv_qa.playback.prefetch import Prefetcher, strip_probe
 from iptv_qa.playback.proxy import READ_CHUNK, read_capped
 from iptv_qa.playback.service import TVPlugin
+from iptv_qa.playback.transcoding import Transcoders
+
+
+class _ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+
+class TranscodePrewarmTests(unittest.TestCase):
+    def test_prewarm_skips_full_capacity_without_evicting_viewer(self):
+        transcoders = Transcoders('ffmpeg', limit=1)
+        self.assertTrue(transcoders.has_room())
+        process = Mock()
+        process.poll.return_value = None
+        transcoders.active['viewer'] = {'process': process, 'last_used': 0}
+
+        self.assertIsNone(transcoders.start('next', 'http://upstream/live', {}, prewarm=True))
+        self.assertIs(transcoders.active['viewer']['process'], process)
+        process.terminate.assert_not_called()
 
 
 class _Handle:
@@ -224,6 +245,129 @@ class ServiceRaceTests(unittest.TestCase):
     def test_strip_probe(self):
         self.assertEqual(strip_probe({'url': 'u', 'probe': {}}), {'url': 'u'})
         self.assertIsNone(strip_probe(None))
+
+
+class KeepAliveAndStreamReuseTests(unittest.TestCase):
+    def test_fetch_upstream_reuses_keepalive_connections(self):
+        from iptv_qa.playback.proxy import fetch_upstream
+
+        connections = []
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def setup(self):
+                connections.append(1)
+                super().setup()
+
+            def do_GET(self):
+                body = b'#EXTM3U\n#EXTINF:6,\nseg.ts\n' if self.path == '/m.m3u8' else b'\x47' * 188
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = _ThreadingHTTPServer(('127.0.0.1', 0), KeepAliveHandler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            base = 'http://127.0.0.1:%d' % server.server_port
+            for path in ('/m.m3u8', '/seg.ts', '/seg2.ts', '/seg3.ts'):
+                status, _, body, _ = fetch_upstream(base + path, {}, 1024 * 1024)
+                self.assertEqual(status, 200)
+                self.assertTrue(len(body) > 0)
+            self.assertEqual(len(connections), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_race_and_adopt_reuses_start_segment_without_reopen(self):
+
+        seg_requests = []
+
+        class SegServer(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == '/m.m3u8':
+                    body = media(4)
+                else:
+                    seg_requests.append(self.path)
+                    body = b'\x47' * 2048
+                self.send_response(200)
+                self.send_header('Content-Type', 'video/mp2t')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = _ThreadingHTTPServer(('127.0.0.1', 0), SegServer)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        p = Prefetcher(mode='full', max_bytes=10 ** 6)
+        try:
+            base = 'http://127.0.0.1:%d' % server.server_port
+            winner = race.race_lines([{'url': base + '/m.m3u8', 'headers': {}}], budget=5, segment_cap=256)
+            self.assertIsNotNone(winner)
+            p.adopt_race(winner)
+            got = p.wait_bytes(base + '/seg2.ts', timeout=2)
+            self.assertIsNotNone(got)
+            self.assertEqual(len(got['data']), 2048)
+            self.assertEqual(seg_requests.count('/seg2.ts'), 1)
+        finally:
+            p.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_parallel_warm_prevents_slow_segment_from_blocking_siblings(self):
+        store = {'http://u/m.m3u8': b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k.key"\n' + media(6).split(b'\n', 1)[1],
+                 'http://u/k.key': b'0123456789abcdef'}
+        for n in range(1, 7):
+            store['http://u/seg%d.ts' % n] = b'\x47' * 188
+        gate = threading.Event()
+
+        def fetch(url, headers, cap):
+            if url.endswith('seg4.ts'):
+                gate.wait(2.0)
+            return 200, _Headers({'content-type': 'video/mp2t'}), store[url], url
+
+        p = Prefetcher(mode='full', fetch_func=fetch, max_bytes=10 ** 6)
+        try:
+            p.adopt_manifest('http://u/m.m3u8', store['http://u/m.m3u8'], {})
+            started = time.monotonic()
+            key_hit = p.wait_bytes('http://u/k.key', timeout=1.0)
+            seg5_hit = p.wait_bytes('http://u/seg5.ts', timeout=1.0)
+            self.assertIsNotNone(key_hit)
+            self.assertIsNotNone(seg5_hit)
+            self.assertLess(time.monotonic() - started, 0.8)
+            gate.set()
+            self.assertIsNotNone(p.wait_bytes('http://u/seg4.ts', timeout=1.0))
+        finally:
+            gate.set()
+            p.close()
+
+    def test_upgrade_light_to_full_warms_bytes_without_rerace(self):
+        store = {'http://u/a.m3u8': media(3), 'http://u/seg1.ts': b'\x47' * 100,
+                 'http://u/seg2.ts': b'\x47' * 100, 'http://u/seg3.ts': b'\x47' * 100}
+        races = []
+        p = Prefetcher(race_func=lambda lines: races.append(1) or {
+            'index': 0, 'url': 'http://u/a.m3u8', 'headers': {}, 'final_url': 'http://u/a.m3u8'},
+            mode='full', fetch_func=fetch_from(store, []), max_bytes=10 ** 6)
+        try:
+            p.warm('main', 'c1', [{'url': 'http://u/a.m3u8', 'headers': {}}], mode='light', wait=True)
+            self.assertIsNone(p.get_bytes('http://u/a.m3u8'))
+            p.warm('main', 'c1', [{'url': 'http://u/a.m3u8', 'headers': {}}], mode='full', wait=True)
+            self.assertEqual(len(races), 1)
+            self.assertIsNotNone(p.get_bytes('http://u/a.m3u8'))
+            self.assertIsNotNone(p.get_bytes('http://u/seg1.ts'))
+        finally:
+            p.close()
 
 
 if __name__ == '__main__':

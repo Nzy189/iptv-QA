@@ -40,7 +40,9 @@ class LibraryAPI:
             with self.library.connect() as db:
                 saved=db.execute('SELECT payload FROM version_states WHERE version_id=?',(identity,)).fetchone()
             state = json.loads(saved[0]) if saved else json.loads((self.library.path.parent/'versions'/identity/'state.json').read_text(encoding='utf-8'))
-            return {'revision':self.library.rollback(state,body.get('revision'))}
+            rev = self.library.rollback(state,body.get('revision'))
+            player.invalidate_channel()
+            return {'revision':rev}
         if operation == 'cleanup':
             token=player.session_token(handler)
             source_id=body.get('source_id','')
@@ -54,6 +56,7 @@ class LibraryAPI:
                 raise ValueError('invalid_reason')
             revision = self.library.act('quarantine',cid,session['library_scope'],
                 session['library_revision'],reason=body['reason'],publish=True)
+            player.invalidate_channel(session['library_scope'], cid)
             session['library_revision'] = revision
             return {'revision':revision,'state':'pending','channel_id':cid}
         if operation == 'report_line':
@@ -81,6 +84,7 @@ class LibraryAPI:
             if quarantined:
                 revision = self.library.act('quarantine', cid, session['library_scope'],
                                           revision, reason='content_mismatch', publish=True)
+            player.invalidate_channel(session['library_scope'], cid)
             session['library_revision'] = revision
             return {'revision':revision,'state':'pending','channel_id':cid,
                     'channel_quarantined':quarantined}
@@ -88,4 +92,5 @@ class LibraryAPI:
             return self.library.preview(body.get('scope'),body.get('channel_id'))
         revision = self.library.act(operation,body.get('channel_id'),body.get('scope'),
             body.get('revision'),body.get('value'),body.get('stream_id'))
+        player.invalidate_channel(body.get('scope'), body.get('channel_id'))
         return {'revision':revision,'state':'unpublished'}

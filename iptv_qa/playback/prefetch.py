@@ -5,7 +5,7 @@ import time
 from collections import OrderedDict
 from urllib.parse import urljoin
 
-from .constants import BOM, MAX_PLAYLIST_BYTES, MAX_SEGMENT_BYTES
+from .constants import BOM, MAX_PLAYLIST_BYTES, MAX_SEGMENT_BYTES, URI_ATTR
 from . import reqlog
 from .proxy import fetch_upstream
 
@@ -36,10 +36,11 @@ class Prefetcher:
         self.max_bytes = max(0, int(max_bytes))
         self._lock = threading.Lock()
         self._entries = OrderedDict()   # (view, channel_id) -> (expires, winner)
+        self._entry_modes = {}          # (view, channel_id) -> mode
         self._bytes = OrderedDict()   # url -> (expires, entry)
         self._byte_total = 0
         self._sem = threading.BoundedSemaphore(max(1, int(max_workers)))
-        self._seg_sem = threading.BoundedSemaphore(max(1, int(max_workers)))
+        self._seg_sem = threading.BoundedSemaphore(max(8, int(max_workers) * 3))
         self._inflight = {}   # url -> Event set once the warm fetch finished
         self._threads = []
         self._stopped = threading.Event()
@@ -55,9 +56,22 @@ class Prefetcher:
             if not hit or hit[0] <= now:
                 if hit:
                     self._entries.pop(key, None)
+                    self._entry_modes.pop(key, None)
                 return None
             self._entries.move_to_end(key)
             return hit[1]
+
+    def invalidate(self, view=None, channel_id=None):
+        """Drop cached channel winner(s) after a library mutation."""
+        with self._lock:
+            if view is None and channel_id is None:
+                self._entries.clear()
+                self._entry_modes.clear()
+                return
+            for key in list(self._entries):
+                if (view is None or key[0] == view) and (channel_id is None or key[1] == channel_id):
+                    self._entries.pop(key, None)
+                    self._entry_modes.pop(key, None)
 
     def _race(self, lines):
         if self.race_func is None:
@@ -76,11 +90,14 @@ class Prefetcher:
         key = (view, channel_id)
         with self._lock:
             self._entries[key] = (now + self.ttl, winner)
+            self._entry_modes[key] = mode
             self._entries.move_to_end(key)
             for old_key in [k for k, v in self._entries.items() if v[0] <= now]:
                 self._entries.pop(old_key, None)
+                self._entry_modes.pop(old_key, None)
             while len(self._entries) > self.max_channels:
-                self._entries.popitem(last=False)
+                old_key, _ = self._entries.popitem(last=False)
+                self._entry_modes.pop(old_key, None)
         if mode == 'full' and self.mode == 'full' and self.max_bytes > 0:
             try:
                 self._warm_bytes(raced)
@@ -94,17 +111,45 @@ class Prefetcher:
         if self.mode == 'off':
             return None
         chosen = mode if mode in self.VALID_MODES else self.mode
-        if chosen == 'off' or self.get(view, channel_id) is not None:
+        if chosen == 'off':
+            return None
+        existing = self.get(view, channel_id)
+        if existing is not None:
+            key = (view, channel_id)
+            with self._lock:
+                prev_mode = self._entry_modes.get(key)
+            if chosen == 'full' and self.mode == 'full' and prev_mode != 'full' and self.max_bytes > 0:
+                with self._lock:
+                    self._entry_modes[key] = 'full'
+                if wait:
+                    try:
+                        self._warm_bytes(existing)
+                    except Exception:
+                        pass
+                    return existing
+                self._spawn_thread(self._upgrade_bytes_guarded, existing)
             return None
         if wait:
             return self._run(view, channel_id, lines, chosen)
-        worker = threading.Thread(target=self._warm_guarded,
-                                  args=(view, channel_id, lines, chosen), daemon=True)
+        self._spawn_thread(self._warm_guarded, view, channel_id, lines, chosen)
+        return None
+
+    def _spawn_thread(self, target, *args):
+        worker = threading.Thread(target=target, args=args, daemon=True)
         with self._lock:
             self._threads = [t for t in self._threads if t.is_alive()]
             self._threads.append(worker)
         worker.start()
-        return None
+
+    def _upgrade_bytes_guarded(self, winner):
+        if not self._sem.acquire(timeout=1.0):
+            return
+        try:
+            self._warm_bytes(winner)
+        except Exception:
+            pass
+        finally:
+            self._sem.release()
 
     def _warm_guarded(self, view, channel_id, lines, mode):
         if not self._sem.acquire(timeout=1.0):
@@ -138,7 +183,7 @@ class Prefetcher:
             self._bytes.move_to_end(url)
             return hit[1]
 
-    def wait_bytes(self, url, timeout=INFLIGHT_WAIT):
+    def wait_bytes(self, url, timeout=INFLIGHT_WAIT, consume=True):
         """get_bytes, but first wait for a warm fetch of this URL still in flight.
 
         Without this, a player asking for a segment the server is already
@@ -146,13 +191,13 @@ class Prefetcher:
         """
         with self._lock:
             event = self._inflight.get(url)
-        if event is not None:
+        if event is not None and timeout > 0:
             started = time.monotonic()
             done = event.wait(timeout)
             reqlog.add_ms('wait_ms', started)
             if not done:
                 reqlog.note(wait_timeout=True)
-        return self.get_bytes(url, consume=True)
+        return self.get_bytes(url, consume=consume)
 
     def _manifest_ttl(self, data):
         # A live media playlist goes stale after a couple of target
@@ -211,8 +256,41 @@ class Prefetcher:
         status, hdrs, data, final_url = self._fetch(url, headers, MAX_PLAYLIST_BYTES)
         return status, hdrs.get('Content-Type'), data, final_url
 
+    def _adopt_segment_stream(self, seg_stream):
+        """Bridge a live winning probe segment stream into the byte cache."""
+        if not seg_stream or self.max_bytes <= 0:
+            return
+        url = seg_stream['url']
+        if seg_stream['event'].is_set():
+            if seg_stream.get('data'):
+                self._store_bytes(url, seg_stream['status'], seg_stream['content_type'],
+                                  seg_stream['data'], seg_stream['final_url'])
+            return
+        event = threading.Event()
+        with self._lock:
+            if url in self._inflight or url in self._bytes:
+                return
+            self._inflight[url] = event
+
+        def finalize():
+            try:
+                seg_stream['event'].wait()
+                data = seg_stream.get('data')
+                if data and 200 <= seg_stream['status'] < 300:
+                    self._store_bytes(url, seg_stream['status'], seg_stream['content_type'],
+                                      data, seg_stream['final_url'])
+            finally:
+                with self._lock:
+                    if self._inflight.get(url) is event:
+                        self._inflight.pop(url, None)
+                event.set()
+
+        self._spawn_thread(finalize)
+
     def _warm_bytes(self, winner, segments=True):
         probe = winner.get('probe') or {}
+        if probe.get('segment_stream') is not None:
+            self._adopt_segment_stream(probe['segment_stream'])
         status, ctype, data, final_url = self._manifest_from(probe.get('manifest'), winner['url'],
                                                              winner['headers'])
         data = self._store_manifest(winner['url'], status, ctype, data, final_url)
@@ -236,67 +314,79 @@ class Prefetcher:
             self._warm_segments(final_url, text, winner['headers'])
 
     def _segment_urls(self, base_url, text):
-        return [urljoin(base_url, uri) for uri in self._media_uris(text)[-WARM_SEGMENTS:]]
+        # Prewarm decryption keys and fMP4 init maps along with the edge segments
+        # so encrypted / fMP4 live streams never block on a cold key/init fetch.
+        assets = []
+        for raw in text.splitlines():
+            line = raw.strip()
+            if line.startswith(('#EXT-X-KEY:', '#EXT-X-MAP:')):
+                for match in URI_ATTR.finditer(line):
+                    uri = match.group(1).strip()
+                    if uri:
+                        assets.append(urljoin(base_url, uri))
+        segs = [urljoin(base_url, uri) for uri in self._media_uris(text)[-WARM_SEGMENTS:]]
+        return list(OrderedDict.fromkeys(assets + segs))
 
-    def _warm_segments(self, base_url, text, headers):
-        urls = [u for u in self._segment_urls(base_url, text) if self.get_bytes(u) is None]
-        events = {}
-        with self._lock:
-            for url in urls:
-                if url not in self._inflight:
-                    events[url] = self._inflight[url] = threading.Event()
+    def _fetch_one_segment(self, url, headers, event):
+        started = time.monotonic()
         try:
-            for url in urls:
-                if url not in events or self._stopped.is_set():
-                    continue
-                started = time.monotonic()
-                try:
-                    status, hdrs, seg, seg_final = self._fetch(url, headers, MAX_SEGMENT_BYTES)
-                    if 200 <= status < 300:
-                        self._store_bytes(url, status,
-                                          hdrs.get('Content-Type') or 'application/octet-stream',
-                                          seg, seg_final)
-                    reqlog.warm(host=_host(url), st=status, b=len(seg),
-                                ms=int((time.monotonic() - started) * 1000))
-                except Exception as error:
-                    reqlog.warm(host=_host(url), err=type(error).__name__,
-                                ms=int((time.monotonic() - started) * 1000))
-                finally:
-                    with self._lock:
-                        if self._inflight.get(url) is events[url]:
-                            self._inflight.pop(url, None)
-                    events[url].set()
+            if self._stopped.is_set():
+                return
+            status, hdrs, seg, seg_final = self._fetch(url, headers, MAX_SEGMENT_BYTES)
+            if 200 <= status < 300:
+                self._store_bytes(url, status,
+                                  hdrs.get('Content-Type') or 'application/octet-stream',
+                                  seg, seg_final)
+            reqlog.warm(host=_host(url), st=status, b=len(seg),
+                        ms=int((time.monotonic() - started) * 1000))
+        except Exception as error:
+            reqlog.warm(host=_host(url), err=type(error).__name__,
+                        ms=int((time.monotonic() - started) * 1000))
         finally:
             with self._lock:
-                for url, event in events.items():
-                    if self._inflight.get(url) is event:
-                        self._inflight.pop(url, None)
-            for event in events.values():
-                event.set()
+                if self._inflight.get(url) is event:
+                    self._inflight.pop(url, None)
+            event.set()
+            self._seg_sem.release()
+
+    def _warm_segments(self, base_url, text, headers, blocking=True):
+        urls = [u for u in self._segment_urls(base_url, text) if self.get_bytes(u) is None]
+        if not urls:
+            return
+        workers = []
+        for url in urls:
+            if self._stopped.is_set():
+                break
+            if not self._seg_sem.acquire(blocking=False):
+                continue
+            event = threading.Event()
+            with self._lock:
+                if url in self._inflight or url in self._bytes:
+                    self._seg_sem.release()
+                    continue
+                self._inflight[url] = event
+            worker = threading.Thread(target=self._fetch_one_segment,
+                                      args=(url, headers, event), daemon=True)
+            with self._lock:
+                self._threads = [t for t in self._threads if t.is_alive()]
+                self._threads.append(worker)
+            workers.append(worker)
+            worker.start()
+        if blocking:
+            for worker in workers:
+                worker.join()
 
     def _spawn_segments(self, base_url, text, headers):
-        if not self._seg_sem.acquire(blocking=False):
-            return  # busy: the player simply fetches the segments itself
-
-        def run():
-            try:
-                self._warm_segments(base_url, text, headers)
-            finally:
-                self._seg_sem.release()
-        worker = threading.Thread(target=run, daemon=True)
-        with self._lock:
-            self._threads = [t for t in self._threads if t.is_alive()]
-            self._threads.append(worker)
-        worker.start()
+        self._warm_segments(base_url, text, headers, blocking=False)
 
     def adopt_race(self, winner):
         """Reuse a fresh foreground race's probe bytes for the channel being opened.
 
         The manifest (and variant) the probe already downloaded is cached at
         once, so the request that triggered the race is answered without a
-        second upstream round trip; the segments a live player starts on are
-        then fetched in the background. These are the bytes the player is
-        about to request anyway, so this is not speculative prefetch.
+        second upstream round trip; the winning start segment stream is
+        adopted if available, and remaining edge segments/keys are fetched in
+        parallel in the background.
         """
         if self.mode == 'off' or self.max_bytes <= 0 or not winner or not winner.get('probe'):
             return

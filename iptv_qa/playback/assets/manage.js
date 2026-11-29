@@ -35,8 +35,13 @@
     });clean.className=row.enabled?'danger':'';box.appendChild(clean);
     box.appendChild(el('h2','候选线路（最多选用前五条）'));
     row.lines.forEach(function(line,index){
-      var item=el('div');item.className='line';item.appendChild(el('div',(index+1)+'. '+line.host));
-      item.appendChild(el('small',(labels[line.evidence]||line.evidence)+' · '+(line.enabled?'启用':'已停用')+
+      var item=el('div');item.className='line';
+      var title=el('div',(index+1)+'. '+line.host+' ');
+      var badge=el('span',labels[line.evidence]||line.evidence);
+      badge.className='badge '+(line.evidence==='stable'?'ok':line.evidence==='pending_review'?'warn':line.enabled?'info':'danger');
+      title.appendChild(badge);
+      item.appendChild(title);
+      item.appendChild(el('small',(line.enabled?'启用':'已停用')+
         (line.eligible?'':' · 未入本轮可播')+' · '+line.last_seen+' · 来源：'+(line.sources||[]).join(' / ')));
       var controls=el('div');controls.className='line-controls';var priority=el('input');priority.type='number';priority.min='0';priority.max='999';
       priority.value=line.priority===null?line.rank:line.priority;priority.setAttribute('aria-label','优先级，数字越小越优先');

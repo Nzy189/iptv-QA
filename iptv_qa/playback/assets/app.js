@@ -12,6 +12,8 @@
   var sourceInput = document.getElementById('source-url');
   var sourceLoad = document.getElementById('source-load');
   var presets = document.getElementById('presets');
+  var sourceToggle = document.getElementById('source-toggle');
+  var sourceDrawer = document.getElementById('source-drawer');
   var searchInput = document.getElementById('search');
   var channelList = document.getElementById('channel-list');
   var overlay = document.getElementById('overlay');
@@ -27,25 +29,59 @@
   var orderBtn = document.getElementById('order-btn');
   var raceBtn = document.getElementById('race-btn');
   var prefetchBtn = document.getElementById('prefetch-btn');
+  var carBtn = document.getElementById('car-btn');
+  var strategyBtn = document.getElementById('strategy-btn');
+  var strategyDrawer = document.getElementById('strategy-drawer');
   var playerArea = document.getElementById('player-area');
+  var streamBadge = document.getElementById('stream-badge');
   var destructionBtn = document.getElementById('destruction-btn');
   var reportBtn = document.getElementById('report-btn');
   var cleanupStatus = document.getElementById('cleanup-status');
   var playBtn = document.getElementById('play-btn');
+  var playBtnText = document.getElementById('play-btn-text');
   var muteBtn = document.getElementById('mute-btn');
   var volumeInput = document.getElementById('volume');
   var fullscreenBtn = document.getElementById('fullscreen-btn');
   var nowPlaying = document.getElementById('now-playing');
   var channelBadge = document.getElementById('channel-badge');
 
+  function defaultCarMode() {
+    var savedCar = localStorage.getItem('tv-car-mode');
+    if (savedCar === '1' || savedCar === '0') return savedCar === '1';
+    try {
+      if (window.matchMedia && (window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(hover: none)').matches)) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   var state = { channels: [], current: -1, hls: null, numberBuffer: '', numberTimer: null,
-                transcoding: false, noVideoNotified: false, slot: 0, setCount: 1,
+                transcoding: false, noVideoNotified: false, slot: 0, setCount: 1, triedSlots: {}, nonHls: {},
+                carMode: defaultCarMode(), strategyOpen: false, activeSourceUrl: '',
                 mode: localStorage.getItem('tv-mode') || 'normal',
                 order: localStorage.getItem('tv-zap-order') === 'random' ? 'random' : 'sequential',
                 libraryScope: null, sourceId: null, sourceSets: 1, destructive: false, destructionTimer: null,
                 destructionDeadline: 0, cleaned: 0, removing: false, reporting: false, triedChannels: {}, generation: 0, sourceRequest: 0, zapAttempts: 0, watchdog: null,
                 race: null, raceOn: localStorage.getItem('tv-source-race') !== '0',
                 prefetchMode: (localStorage.getItem('tv-prefetch') || 'light') };
+
+  function nonHlsKey(index, slot) {
+    var ch = state.channels[index];
+    return (ch && ch.id ? ch.id : 'idx:' + index) + ':' + slot;
+  }
+
+  function markNonHls(index, slot) {
+    state.nonHls[nonHlsKey(index, slot)] = true;
+  }
+
+  function clearNonHlsChannel(index) {
+    var ch = state.channels[index];
+    var prefix = (ch && ch.id ? ch.id : 'idx:' + index) + ':';
+    Object.keys(state.nonHls).forEach(function (k) {
+      if (k.indexOf(prefix) === 0) delete state.nonHls[k];
+    });
+  }
 
   function showLogin() {
     loginWrap.hidden = false;
@@ -115,13 +151,19 @@
       item.dataset.index = index;
       var num = document.createElement('span');
       num.className = 'ch-num';
-      num.textContent = index + 1;
+      num.textContent = (index + 1 < 10 ? '0' : '') + (index + 1);
       var name = document.createElement('span');
       name.className = 'ch-name';
       name.textContent = channel.name;
       if (channel.group) name.title = channel.group;
       item.appendChild(num);
       item.appendChild(name);
+      if (channel.line_count > 1) {
+        var meta = document.createElement('span');
+        meta.className = 'ch-meta';
+        meta.textContent = channel.line_count + '线';
+        item.appendChild(meta);
+      }
       item.addEventListener('click', function () {
         play(index);
         if (window.innerWidth <= 900) sidebar.classList.remove('open');
@@ -163,6 +205,7 @@
           ? '总表已更新，请重新加载分组后再清理' : (data.error || '清理未保存'));
         if (state.sourceId !== source) return;
         state.cleanupRevision = data.revision;
+        clearNonHlsChannel(index);
         if (data.channel_quarantined) {
           channel.removed = true;
           cleanupStatus.textContent = '已清理 1 条线路 · 该频道已无可播线路，移入清理区 · 可在管理页恢复';
@@ -210,37 +253,59 @@
     return true;
   }
 
-  function armDestruction() {
+  function armDestruction(budget) {
     clearDestruction();
     if(!state.destructive||!state.libraryScope||state.current<0)return;
-    state.destructionDeadline=Date.now()+20000;
+    budget=budget||20000;
+    state.destructionDeadline=Date.now()+budget;
     var generation=state.generation;
     state.destructionTimer=setTimeout(function(){
       if(generation===state.generation)removeFailed('startup_timeout');
-    },20000);
+    },budget);
+  }
+
+  // FLV/MP4/RTMP and browser-unsupported codecs are format problems, not dead
+  // sources: cleanup mode must try the server transcode before judging them,
+  // and the transcode gets its own budget because FFmpeg needs a few seconds.
+  var TRANSCODE_BUDGET_MS = 30000;
+  function startTranscodeFallback() {
+    // extend once per channel switch, so five FLV lines cannot stretch it to minutes
+    if (state.destructive && state.destructionTimer && state.transcodeExtended !== state.generation) {
+      state.transcodeExtended = state.generation;
+      armDestruction(TRANSCODE_BUDGET_MS);
+    }
+    startPlayback(true);
   }
 
   function clearWatchdog() {
     if (state.watchdog) { clearTimeout(state.watchdog); state.watchdog = null; }
   }
 
-  function armWatchdog() {
+  // A server transcode needs FFmpeg to connect, read and cut its first
+  // segment (about 10 s on slow sources) before anything can buffer.
+  var TRANSCODE_WATCHDOG_MS = 30000;
+  function armWatchdog(delay) {
     clearWatchdog();
     if (state.destructive || state.mode !== 'enhanced') return;
+    delay = delay || 10000;
     state.watchdog = setTimeout(function () {
       if (video.buffered.length > 0 || video.readyState >= 2) return;
       if (state.race && state.race.candidates.some(function (c) {
         return !c.dropped && (c.video.readyState >= 2 || c.video.buffered.length > 0);
       })) return;
-      advanceAfterFailure('10 秒未加载');
-    }, 10000);
+      advanceAfterFailure(Math.round(delay / 1000) + ' 秒未加载');
+    }, delay);
   }
 
   function advanceAfterFailure(reason) {
     clearWatchdog();
     endRace(null);
-    if (state.slot + 1 < state.setCount) {
-      state.slot += 1;
+    var nextSlot = -1;
+    for (var s = 0; s < state.setCount; s += 1) {
+      if (!state.triedSlots[s]) { nextSlot = s; break; }
+    }
+    if (nextSlot >= 0) {
+      state.slot = nextSlot;
       state.transcoding = false;
       if (state.hls) { state.hls.destroy(); state.hls = null; }
       startPlayback(false);
@@ -274,10 +339,11 @@
     var isManifest = window.Hls && /manifestParsing/i.test(String(data.details || ''));
     // The proxy rejects non-HLS manifests with HTTP 415 before buffering them.
     var isNotHls = data.response && data.response.code === 415;
-    if ((isMedia || isManifest || isNotHls) && !state.transcoding && !state.destructive) {
+    if (isNotHls) markNonHls(state.current, state.slot);
+    if ((isMedia || isManifest || isNotHls) && !state.transcoding) {
       showOverlay(isMedia ? '画面编码浏览器不支持，启动服务器转码…' : '该频道不是浏览器可播格式，启动服务器转码…');
       if (state.hls) { state.hls.destroy(); state.hls = null; }
-      startPlayback(true);
+      startTranscodeFallback();
       return;
     }
     if (advanceAfterFailure(data.details)) return;
@@ -305,15 +371,22 @@
     var isManifest = data && window.Hls && /manifestParsing/i.test(String(data.details || ''));
     var isNotHls = data && data.response && data.response.code === 415;
     candidate.dropped = true;
+    state.triedSlots[candidate.slot] = true;
+    if (isNotHls) markNonHls(state.current, candidate.slot);
     if (isMedia) race.mediaError = true;
     if (isManifest || isNotHls) race.manifestError = true;
+    if (isMedia || isManifest || isNotHls) {
+      if (race.transcodeSlot === undefined || candidate.slot < race.transcodeSlot) {
+        race.transcodeSlot = candidate.slot;
+      }
+    }
     if (candidate.hls && !candidate.hls.destroyed) { candidate.hls.destroy(); if (candidate.main) state.hls = null; }
     if (!candidate.main && candidate.video.parentNode) candidate.video.parentNode.removeChild(candidate.video);
     if (race.candidates.every(function (c) { return c.dropped; })) {
       endRace(race, null);
-      if ((race.mediaError || race.manifestError) && !state.destructive) {
-        state.slot = 0;
-        startPlayback(true);
+      if (race.mediaError || race.manifestError) {
+        state.slot = race.transcodeSlot !== undefined ? race.transcodeSlot : 0;
+        startTranscodeFallback();
       } else {
         state.slot = race.candidates.length - 1;
         advanceAfterFailure('多线路竞速全部失败');
@@ -329,6 +402,7 @@
     var el = candidate.video;
     state.hls = candidate.hls;
     state.slot = candidate.slot;
+    state.triedSlots[candidate.slot] = true;
     if (old.parentNode) old.parentNode.replaceChild(el, old);
     old.removeAttribute('id');
     old.pause();
@@ -398,8 +472,14 @@
   }
 
   function startPlayback(transcode) {
-    state.transcoding = !!transcode;
     var index = state.current;
+    state.triedSlots[state.slot] = true;
+    if (!transcode && state.nonHls && state.nonHls[nonHlsKey(index, state.slot)]) {
+      startTranscodeFallback();
+      return;
+    }
+    state.transcoding = !!transcode;
+    updateStreamBadge();
     var generation = state.generation;
     if (transcode) showOverlay('该频道需要服务器转码，正在启动…（约 5 秒）');
     else if (state.slot > 0) showOverlay('本套源失败，自动尝试备用源（' + (state.slot + 1) + '/' + state.setCount + '）…');
@@ -457,9 +537,9 @@
       }, { once: true });
       video.addEventListener('error', function () {
         if (state.generation !== generation) return;
-        if (!state.transcoding && !state.destructive) {
+        if (!state.transcoding) {
           showOverlay('该频道不是浏览器可播格式，启动服务器转码…');
-          startPlayback(true);
+          startTranscodeFallback();
           return;
         }
         if (advanceAfterFailure('播放出错')) return;
@@ -468,7 +548,7 @@
     } else {
       showError('当前浏览器不支持 HLS 播放');
     }
-    armWatchdog();
+    armWatchdog(transcode ? TRANSCODE_WATCHDOG_MS : 10000);
   }
 
   function play(index, viaZap) {
@@ -483,6 +563,7 @@
     state.transcoding = false;
     state.noVideoNotified = false;
     state.slot = 0;
+    state.triedSlots = {};
     if (!viaZap) { state.zapAttempts = 0; state.triedChannels = {}; }
     state.triedChannels[i] = true;
     var channel = state.channels[i];
@@ -490,6 +571,7 @@
     armDestruction();
     nowPlaying.textContent = (i + 1) + ' · ' + channel.name;
     channelBadge.textContent = (i + 1) + ' ' + channel.name;
+    updateStreamBadge();
     highlightChannel(i);
     updateMediaMetadata();
     registerMediaHandlers();
@@ -537,8 +619,26 @@
     if (video.paused) { video.play().catch(function () {}); } else { video.pause(); }
   }
 
+  function updateStreamBadge() {
+    if (state.current < 0) { streamBadge.hidden = true; return; }
+    var parts = [];
+    if (video.videoWidth && video.videoHeight) {
+      parts.push(video.videoWidth + '×' + video.videoHeight);
+    }
+    if (state.transcoding) {
+      parts.push('服务器转码');
+    } else if (state.setCount > 1) {
+      parts.push('线路 ' + (state.slot + 1) + '/' + state.setCount);
+    }
+    if (!parts.length) { streamBadge.hidden = true; return; }
+    streamBadge.textContent = 'LIVE · ' + parts.join(' · ');
+    streamBadge.hidden = false;
+  }
+
   function updatePlayBtn() {
-    playBtn.textContent = video.paused ? '播放' : '暂停';
+    var label = video.paused ? '播放' : '暂停';
+    if (playBtnText) playBtnText.textContent = label;
+    else playBtn.textContent = label;
   }
 
   function toggleMute() {
@@ -601,7 +701,11 @@
         }
         state.channels = data.channels;
         state.sourceId=data.source_id||null;state.libraryScope=data.library_scope||null;
-        state.sourceSets=data.sets||1;state.cleaned=0;
+        state.sourceSets=data.sets||1;state.cleaned=0;state.nonHls={};
+        state.activeSourceUrl = url;
+        highlightPresets();
+        sourceDrawer.hidden = true;
+        sourceToggle.setAttribute('aria-expanded', 'false');
         destructionBtn.disabled=!state.libraryScope;
         reportBtn.disabled=!state.libraryScope;
         state.setCount = data.sets || 1;
@@ -668,6 +772,16 @@
   sourceInput.addEventListener('keydown', function (event) {
     if (event.key === 'Enter') loadSource(sourceInput.value.trim());
   });
+  function highlightPresets() {
+    var list = presets.children || [];
+    for (var i = 0; i < list.length; i += 1) {
+      var btn = list[i];
+      if (btn && btn.classList && btn.dataset) {
+        btn.classList.toggle('active', Boolean(state.activeSourceUrl && btn.dataset.url === state.activeSourceUrl));
+      }
+    }
+  }
+
   function renderPresets() {
     fetch('/api/tv/playlists').then(function (response) {
       return response.json();
@@ -680,6 +794,7 @@
         button.title = item.url;
         presets.appendChild(button);
       });
+      highlightPresets();
     }).catch(function () {});
   }
 
@@ -690,7 +805,34 @@
     loadSource(button.dataset.url);
   });
   searchInput.addEventListener('input', renderList);
-  menuBtn.addEventListener('click', function () { sidebar.classList.toggle('open'); });
+  menuBtn.addEventListener('click', function () {
+    if (window.innerWidth <= 900) sidebar.classList.toggle('open');
+    else sidebar.classList.toggle('collapsed');
+  });
+  sourceToggle.addEventListener('click', function () {
+    sourceDrawer.hidden = !sourceDrawer.hidden;
+    sourceToggle.setAttribute('aria-expanded', String(!sourceDrawer.hidden));
+  });
+  function updateCarBtn() {
+    app.classList.toggle('car-mode', state.carMode);
+    carBtn.textContent = '车机触控：' + (state.carMode ? '开' : '关');
+    carBtn.setAttribute('aria-pressed', String(state.carMode));
+  }
+  carBtn.addEventListener('click', function () {
+    state.carMode = !state.carMode;
+    localStorage.setItem('tv-car-mode', state.carMode ? '1' : '0');
+    updateCarBtn();
+  });
+  function updateStrategyDrawer() {
+    strategyDrawer.hidden = !state.strategyOpen;
+    strategyBtn.setAttribute('aria-expanded', String(state.strategyOpen));
+    strategyBtn.textContent = state.strategyOpen ? '播放策略 ▴' : '播放策略 ▾';
+  }
+  updateStrategyDrawer();
+  strategyBtn.addEventListener('click', function () {
+    state.strategyOpen = !state.strategyOpen;
+    updateStrategyDrawer();
+  });
   prevBtn.addEventListener('click', prev);
   nextBtn.addEventListener('click', next);
   function updateModeBtn() {
@@ -779,13 +921,15 @@
     if (state.current >= 0) play(state.current);
   });
   function bindVideoEvents(el) {
-    el.addEventListener('play', function () { updatePlayBtn(); updateMediaPlayback(); });
+    el.addEventListener('play', function () { updatePlayBtn(); updateMediaPlayback(); updateStreamBadge(); });
     el.addEventListener('playing', function () {
       clearDestruction();
       if (autoplayNotice) hideOverlay();
       maybePrefetch();
       updateMediaPlayback();
+      updateStreamBadge();
     });
+    el.addEventListener('loadedmetadata', updateStreamBadge);
     el.addEventListener('pause', function () { updatePlayBtn(); updateMediaPlayback(); });
     el.addEventListener('progress', function () {
       if (el.buffered.length > 0 || el.readyState >= 2) clearWatchdog();
@@ -877,10 +1021,10 @@
     if (state.current < 0 || video.paused || video.videoWidth > 0) return;
     if (video.currentTime < 2) return;
     if (!state.transcoding) {
-      state.transcoding = true;
       showOverlay('未检测到画面，启动服务器转码…');
+      endRace(null);
       if (state.hls) { state.hls.destroy(); state.hls = null; }
-      startPlayback(true);
+      startTranscodeFallback();
     } else if (!state.noVideoNotified) {
       state.noVideoNotified = true;
       showOverlay('该频道只有声音，没有画面（纯音频源）');
@@ -900,6 +1044,7 @@
   renderPresets();
 
   if (!document.documentElement.requestFullscreen) fullscreenBtn.hidden = true;
+  updateCarBtn();
   updateModeBtn();
   updateRaceBtn();
 
@@ -913,6 +1058,8 @@
       if (data.ok && data.count > 0) {
         state.channels = data.channels;
         state.sourceId=data.source_id||null;state.libraryScope=data.library_scope||null;state.sourceSets=data.sets||1;
+        state.activeSourceUrl = data.source || '';
+        highlightPresets();
         destructionBtn.disabled=!state.libraryScope;
         reportBtn.disabled=!state.libraryScope;
         state.setCount = data.sets || 1;
@@ -920,7 +1067,9 @@
         renderList();
         showOverlay('选择频道开始观看');
       } else {
-        showOverlay(saved ? '点"加载"恢复上次的订阅' : '填入订阅链接，点"加载"开始');
+        sourceDrawer.hidden = false;
+        sourceToggle.setAttribute('aria-expanded', 'true');
+        showOverlay(saved ? '点"加载"恢复上次的订阅' : '选择上方分组或粘贴 M3U 链接');
       }
     });
   }).catch(function () {

@@ -9,39 +9,61 @@
 <body>
 <div id="login" class="login-wrap" hidden>
   <form id="login-form" class="login-card">
+    <div class="login-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="13" rx="3"/><path d="M8 21h8M12 18v3"/><path d="M10 9.5l5 2.5-5 2.5z" fill="currentColor" stroke="none"/></svg>
+    </div>
     <h1>网页电视</h1>
-    <p class="login-sub">输入访问密码</p>
+    <p class="login-sub">输入访问密码进入放映</p>
     <input id="login-password" type="password" autocomplete="off" placeholder="访问密码" required>
-    <button type="submit" class="primary-btn">进入</button>
+    <button type="submit" class="primary-btn">进入放映</button>
     <p id="login-error" class="login-error" hidden>密码不对，请重试</p>
   </form>
 </div>
 <div id="app" hidden>
   <header class="topbar">
-    <button id="menu-btn" class="icon-btn" title="频道列表" aria-label="频道列表">≡</button>
-    <div class="topbar-title">网页电视<span id="channel-badge" class="channel-badge"></span></div>
+    <button id="menu-btn" class="icon-btn" title="收起/展开频道列表" aria-label="收起/展开频道列表">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+    <div class="topbar-title">
+      <span class="brand-name">网页电视</span>
+      <span class="brand-tag">iptv-QA</span>
+      <span id="channel-badge" class="channel-badge"></span>
+    </div>
     <div class="topbar-actions">
-      <a href="/tv/manage/" class="ctl-btn">管理频道</a><a href="/" class="ctl-btn">频道中心</a>
-      <button id="fullscreen-btn" class="icon-btn" title="全屏 (F)" aria-label="全屏">全屏</button>
+      <button id="car-btn" class="pill-btn" aria-pressed="false" title="放大触控按键与频道行高，适配车机与触屏">车机触控：关</button>
+      <a href="/tv/manage/" class="nav-link">管理频道</a>
+      <a href="/" class="nav-link">频道中心</a>
+      <button id="fullscreen-btn" class="icon-btn" title="全屏 (F)" aria-label="全屏">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+      </button>
     </div>
   </header>
   <main class="layout">
     <aside id="sidebar" class="sidebar">
       <div class="source-box">
-        <label class="source-label" for="source-url">订阅链接（m3u）</label>
-        <div class="source-row">
-          <input id="source-url" type="url" placeholder="https://…/iptv_set1.m3u" spellcheck="false">
-          <button id="source-load" class="primary-btn">加载</button>
+        <div class="presets-head">
+          <span class="source-label">频道分组</span>
+          <button id="source-toggle" type="button" class="mini-pill" aria-expanded="false" title="手动加载 M3U 链接">M3U 链接</button>
         </div>
-        <span class="source-label">选择频道分组 · 多源竞速开启时同时尝试最多五条线路，先出画面者播放</span>
         <div class="presets" id="presets"></div>
+        <div id="source-drawer" class="source-drawer" hidden>
+          <label class="source-label" for="source-url">自定义订阅链接（m3u）</label>
+          <div class="source-row">
+            <input id="source-url" type="url" placeholder="https://…/iptv_set1.m3u" spellcheck="false">
+            <button id="source-load" class="primary-btn compact-btn">加载</button>
+          </div>
+        </div>
       </div>
-      <input id="search" type="search" placeholder="搜索频道" aria-label="搜索频道">
-      <p id="cleanup-status" class="source-label" role="status"></p>
+      <div class="search-wrap">
+        <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5" stroke-linecap="round"/></svg>
+        <input id="search" type="search" placeholder="搜索频道名或分组" aria-label="搜索频道">
+      </div>
+      <p id="cleanup-status" class="cleanup-status" role="status"></p>
       <div id="channel-list" class="channel-list"></div>
     </aside>
     <section id="player-area" class="player-area">
       <video id="video" playsinline></video>
+      <div id="stream-badge" class="stream-badge" hidden></div>
       <div id="overlay" class="overlay" hidden>
         <div id="overlay-text" class="overlay-text"></div>
         <button id="retry-btn" class="primary-btn" hidden>重试</button>
@@ -50,25 +72,48 @@
     </section>
   </main>
   <footer class="controls">
-    <button id="prev-btn" class="ctl-btn" title="上一个 (↑)">上一个</button>
-    <button id="play-btn" class="ctl-btn" title="播放/暂停 (空格)">播放</button>
-    <button id="next-btn" class="ctl-btn" title="下一个 (↓)">下一个</button>
-    <button id="random-btn" class="ctl-btn" title="随机 (R)">随机</button>
-    <button id="mode-btn" class="ctl-btn" title="增强模式会在当前频道的备用线路都失败后换台">普通模式</button>
-    <button id="destruction-btn" class="ctl-btn" aria-pressed="false" disabled title="仅受管频道可用：20秒内耗尽线路仍无法起播，移入可恢复清理区">失效清理：关</button>
-    <button id="report-btn" class="ctl-btn" disabled title="画面内容不对（广告/失效提示）时点击：清理当前线路，可在管理页恢复">报错清理</button>
-    <button id="order-btn" class="ctl-btn" title="增强模式自动换台顺序" aria-pressed="false">顺序换台</button>
-    <button id="race-btn" class="ctl-btn" aria-pressed="true" title="换台时同时尝试最多五条线路，先出画面者播放；关闭后逐条顺序尝试">多源竞速：开</button>
-    <button id="prefetch-btn" class="ctl-btn" aria-pressed="false" title="看当前台时后台预热下一个台：关 / 轻量 / 完整">下一台预热：轻量</button>
-    <div class="number-box">
-      <input id="channel-input" type="number" min="1" placeholder="台号" aria-label="频道号">
-      <button id="go-btn" class="ctl-btn">GO</button>
+    <div class="transport-row">
+      <button id="prev-btn" class="ctl-btn transport-btn" title="上一个 (↑)">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+        <span>上一个</span>
+      </button>
+      <button id="play-btn" class="ctl-btn transport-btn transport-primary" title="播放/暂停 (空格)">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z"/></svg>
+        <span id="play-btn-text">播放</span>
+      </button>
+      <button id="next-btn" class="ctl-btn transport-btn" title="下一个 (↓)">
+        <span>下一个</span>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+      </button>
+      <button id="random-btn" class="ctl-btn transport-btn" title="随机 (R)">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+        <span>随机</span>
+      </button>
     </div>
-    <div class="volume-box">
-      <button id="mute-btn" class="icon-btn" title="静音 (M)" aria-label="静音">音量</button>
-      <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="音量">
+    <div class="utility-row">
+      <div class="utility-left">
+        <div class="volume-box">
+          <button id="mute-btn" class="ctl-btn sec-btn" title="静音 (M)" aria-label="静音">音量</button>
+          <input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="音量">
+        </div>
+        <div class="number-box">
+          <input id="channel-input" type="number" min="1" placeholder="台号" aria-label="频道号">
+          <button id="go-btn" class="ctl-btn sec-btn">GO</button>
+        </div>
+        <button id="strategy-btn" class="ctl-btn sec-btn" aria-expanded="false" title="展开/收起竞速、预热与换台策略">播放策略 ▾</button>
+        <div id="now-playing" class="now-playing"></div>
+      </div>
+      <div class="safety-group">
+        <button id="report-btn" class="ctl-btn sec-btn report-btn" disabled title="画面内容不对（广告/失效提示）时点击：清理当前线路，可在管理页恢复">报错清理</button>
+        <button id="destruction-btn" class="ctl-btn sec-btn cleanup-btn" aria-pressed="false" disabled title="仅受管频道可用：20秒内耗尽线路仍无法起播，移入可恢复清理区">失效清理：关</button>
+      </div>
     </div>
-    <div id="now-playing" class="now-playing"></div>
+    <div id="strategy-drawer" class="strategy-drawer" hidden>
+      <button id="race-btn" class="ctl-btn sec-btn" aria-pressed="true" title="换台时同时尝试最多五条线路，先出画面者播放；关闭后逐条顺序尝试">多源竞速：开</button>
+      <button id="prefetch-btn" class="ctl-btn sec-btn" aria-pressed="false" title="看当前台时后台预热下一个台：关 / 轻量 / 完整">下一台预热：轻量</button>
+      <button id="mode-btn" class="ctl-btn sec-btn" title="增强模式会在当前频道的备用线路都失败后换台">普通模式</button>
+      <button id="order-btn" class="ctl-btn sec-btn" title="增强模式自动换台顺序" aria-pressed="false">顺序换台</button>
+    </div>
   </footer>
 </div>
 <script src="/tv/hls.min.js"></script>

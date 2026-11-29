@@ -48,6 +48,7 @@ function player(count = 40, sets = 3) {
   };
   const sandbox = {
     document, Hls, window: { Hls, innerWidth: 1200, confirm: () => true },
+    navigator: { onLine: true }, location: { search: "" },
     localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
     setTimeout(callback, delay) { const id = ++counter; timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); }, setInterval() {},
@@ -121,6 +122,34 @@ function player(count = 40, sets = 3) {
 {
   const p=player();p.play(0);p.elements['destruction-btn'].click();
   assert.ok(!p.state.destructive,'custom playlists cannot enable destructive cleanup');
+}
+{
+  // cleanup mode: a non-HLS (FLV/MP4) line is a format problem, so it is transcoded, not removed
+  const p=player(3,1);p.state.libraryScope='main';p.state.sourceId='snapshot';p.state.prefetchMode='off';
+  p.play(0);p.elements['destruction-btn'].click();
+  const before=p.state.destructionDeadline;
+  p.instances[0].events.error('error',{fatal:true,type:'network',details:'manifestLoadError',response:{code:415}});
+  assert.equal(p.instances[1].url,'/tv/transcode/0/0?source_id=snapshot','cleanup mode still falls back to server transcoding');
+  assert.ok(p.state.destructionTimer,'the cleanup timer keeps running during the transcode');
+  assert.ok(p.state.destructionDeadline-before>=9000,'the transcode gets its own longer budget');
+  const extended=p.state.destructionDeadline;
+  p.instances[1].events.error('error',{fatal:true,type:'network',details:'manifestLoadError',response:{code:502}});
+  assert.ok(p.state.destructionDeadline<=extended,'the budget is extended only once per channel');
+}
+{
+  // normal (enhanced) mode: the watchdog must not abandon a transcode that is still starting
+  const p=player(3,1);p.state.mode='enhanced';p.play(0);
+  p.instances[0].events.error('error',{fatal:true,type:'network',details:'manifestLoadError',response:{code:415}});
+  assert.equal(p.instances[1].url,'/tv/transcode/0/0');
+  const dog=[...p.timers.values()].filter(t=>t.callback&&t.delay>=10000).map(t=>t.delay);
+  assert.ok(dog.includes(30000),'a transcode start gets a 30-second watchdog, got '+dog);
+  assert.ok(!dog.includes(10000),'the 10-second watchdog is replaced during the transcode');
+}
+{
+  const p=player(3,1);p.state.libraryScope='main';p.state.sourceId='snapshot';p.state.prefetchMode='off';
+  p.play(0);p.elements['destruction-btn'].click();
+  p.instances[0].events.error('error',{fatal:true,type:'network',details:'manifestLoadError'});
+  assert.equal(p.instances.length,1,'a dead source in cleanup mode is not transcoded');
 }
 {
   const p = player(3, 5); p.state.mode = 'enhanced'; p.state.channels[0].line_count = 5; p.play(0);
@@ -331,6 +360,60 @@ function player(count = 40, sets = 3) {
     assert.equal(p.instances[0].url, '/tv/play/0/0',
       'non-library playback still starts on slot 0 synchronously');
     assert.equal(p.state.slot, 0);
+  }
+  {
+    // Prewarm starts on slot 2; when slot 2 fails, enhanced mode falls back to slots 0, 1, 3
+    const p = player(3, 4); p.state.mode = 'enhanced';
+    p.state.libraryScope = 'main'; p.state.prefetchMode = 'light'; p.state.order = 'sequential';
+    p.sandbox.fetch = (url) => {
+      if (url.indexOf('/api/tv/prefetch') === 0) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, slot: 2 }) });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    };
+    p.play(0);
+    await settle(); await settle();
+    assert.equal(p.instances[0].url, '/tv/play/0/2');
+    p.instances[0].events.error('error', { fatal: true, type: 'network', details: 'manifestLoadError' });
+    assert.equal(p.instances[1].url, '/tv/play/0/0', 'fallback does not skip earlier slot 0');
+    p.instances[1].events.error('error', { fatal: true, type: 'network', details: 'manifestLoadError' });
+    assert.equal(p.instances[2].url, '/tv/play/0/1', 'fallback visits slot 1 next');
+    p.instances[2].events.error('error', { fatal: true, type: 'network', details: 'manifestLoadError' });
+    assert.equal(p.instances[3].url, '/tv/play/0/3', 'fallback visits slot 3 next');
+  }
+  {
+    // Non-HLS 415 is remembered per channel+slot so revisiting skips the 415 round trip
+    const p = player(3, 1); p.state.channels[0].id = 'flv-ch';
+    p.play(0);
+    assert.equal(p.instances[0].url, '/tv/play/0/0');
+    p.instances[0].events.error('error', { fatal: true, type: 'network', details: 'manifestLoadError', response: { code: 415 } });
+    assert.equal(p.instances[1].url, '/tv/transcode/0/0');
+    p.play(1);
+    p.play(0);
+    assert.equal(p.instances[p.instances.length - 1].url, '/tv/transcode/0/0', 'revisiting known FLV channel goes straight to transcode');
+  }
+  {
+    // Mixed race: slot 0 times out with load error, slot 1 returns 415 -> transcode slot 1, not dead slot 0
+    const p = player(3, 2); p.play(0);
+    p.instances[0].events.error('error', { fatal: true, type: 'network', details: 'manifestLoadError' });
+    p.instances[1].events.error('error', { fatal: true, type: 'network', details: 'manifestLoadError', response: { code: 415 } });
+    assert.equal(p.instances[2].url, '/tv/transcode/0/1', 'mixed race transcodes the 415 slot instead of dead slot 0');
+  }
+  {
+    // Car mode toggle persists and strategy drawer / wide-screen sidebar collapse work
+    const p = player(3, 1);
+    assert.equal(p.state.carMode, false);
+    p.elements['car-btn'].click();
+    assert.equal(p.state.carMode, true);
+    assert.equal(p.storage.get('tv-car-mode'), '1');
+    assert.equal(p.elements['car-btn'].textContent, '车机触控：开');
+    assert.equal(p.elements['strategy-drawer'].hidden, true);
+    p.elements['strategy-btn'].click();
+    assert.equal(p.elements['strategy-drawer'].hidden, false);
+    const sidebarOps = [];
+    p.elements.sidebar.classList = { toggle: (cls) => sidebarOps.push(cls), remove() {} };
+    p.elements['menu-btn'].click();
+    assert.deepEqual(sidebarOps, ['collapsed'], 'wide-screen menu button collapses sidebar');
   }
   {
     // app.js and index.html must ship together: every element id referenced by
